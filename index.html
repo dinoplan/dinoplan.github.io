@@ -4,28 +4,92 @@
   ============================================
   Release Version 6.31  ·  파일명: Index_Rev631
   ============================================
-  [Rev631 변경점 — 메모 저장을 '무조건 저장'으로 단순화 (변경 판정 제거)]
-    · 증상: PC에서 메모를 수정하고 '닫기'를 눌렀는데 수정 이력에도 안 남고
-      모바일에도 반영되지 않는 데이터 손실이 재발.
-    · 원인(구조): 닫을 때 스냅샷(_memoOpenSnapshot)과 비교해 '바뀌었을 때만'
-      저장·이력을 남기는 변경 판정(changed/isDirty)이 있었고, 여기에 로그인 직후
-      클라우드 저장을 보류하는 입구 가드(_cloudMemoLoaded)가 겹쳐, 특정 타이밍에
-      저장이 조용히 누락될 수 있었다.
-    · 정책 변경: 판단 루틴을 전부 제거. 메모장에 들어왔다 나가면 내용이 같든
-      다르든 '무조건' 본문 저장 + 이력 1개 적립 + 클라우드 push.
-    · 구현:
-      - _memoOpenSnapshot 변수와 changed/isDirty 변경 판정 완전 삭제.
-      - _bareCloseMemo: 무조건 memoText 반영 → 무조건 memoHistory.unshift →
-        로컬 저장 → cloudSaveMemo(…, force=true)로 무조건 push.
-      - cloudSaveMemo(memo, memoHist, force): force=true면 _cloudMemoLoaded
-        가드를 건너뛴다. 사용자가 직접 닫은 명시적 저장만 무조건 올리고,
-        자동 배경 저장(import·레거시)은 종전대로 가드 유지.
-      - onCloudMemoData: 메모장이 열려 있으면(panelOpen) 본문·화면을 건드리지
-        않고, 닫혀 있을 때만 서버 최신을 로컬에 반영. 히스토리는 항상 반영.
-    · 이력 상한: 최신순 500개 유지(판단 아님, 단순 상한). 이 상한을 사용자가
-      알 수 있도록 '메모 수정 이력' → '메모 수정 이력 (최대 500개)'로 라벨 변경.
-    · 사용자 표기 버전(v1.0.0)은 유지, 내부 리비전만 Rev631로 올림.
-  ============================================
+  [Rev631 변경점 — 코너 기간 일정 표시 + 메모 유실 4건 수정] (v1.0.1)
+    ── A. 우상단 코너(직전달 토/일)에 기간 일정 표시
+      · 증상: 코너 줄에 단일일 일정만 떴다. 주말에 걸친 주요/개인/휴일 기간
+        일정이 코너에서만 보이지 않음(본문 주말칸은 Rev628에서 이미 처리됨).
+      · 원인: 필터가 e.start===di && e.end===di 로 '그날 시작해서 그날 끝'만
+        잡았다. → e.start<=di && e.end>=di ('걸치는' 판정)로 교체.
+      · 단, 업무는 단일·기간 구분 없이 제외(Rev628 주말 규칙과 동일). 평일에서
+        시작해 주말로 걸친 업무가 코너로 새어 나오는 것 차단. 코너 탭 시 열리는
+        openDay도 주말에서 업무를 거르므로 표시/내용 어긋남도 함께 방지.
+      · 공휴일 우선 표시·6글자 자르기·+N 표기·클릭 핸들러는 종전 그대로.
+    ── B. 메모 수정 이력이 통째로 사라지던 버그 (데이터 유실)
+      · 증상: PC에서 메모를 고친 뒤, 자고 있던 폰을 깨워 메모장을 나오자
+        PC 본문이 옛값으로 되돌아가고 이력에서도 PC 수정분이 사라졌다.
+      · 원인 1 (이력) — cloudSaveMemo가 memoHist를 '통째 교체'로 저장했다.
+        오프라인 동안 다른 기기가 쌓은 항목을 내 배열은 모르므로, 깨어나서
+        저장하는 순간 그 항목들이 지워졌다. 네트워크가 끊긴 기기가 "내가 아는
+        이력이 전부"라고 서버에 선언하는 구조가 문제였다.
+        → arrayUnion으로 전환. "이 항목들을 추가해줘"라고 서버에 맡긴다.
+          저장 전에 읽을 필요가 없어 오프라인에서도 안전하고(큐에 담겼다가
+          나중에 반영), 두 기기가 동시에 올려도 서로를 지우지 않는다.
+          setDoc+merge는 유지(updateDoc과 달리 문서 없어도 생성됨).
+        → 받는 쪽(onCloudMemoData)도 교체가 아니라 mergeMemoHist()로 합친다.
+          옛 버전이 깔린 기기가 아직 통째 교체를 하거나, 정리 직후 스냅샷이
+          내 로컬보다 적을 수 있어 양쪽 모두 합쳐야 안전하다.
+      · 원인 2 (본문) — _bareCloseMemo가 changed와 무관하게 클라우드에 push해,
+        아무것도 안 고친 기기가 메모장을 열었다 닫기만 해도 본문을 덮었다.
+        → changed일 때만 push. 읽기만 한 기기는 쓰지 않는다.
+      · 용량 방어 — arrayUnion은 '추가'만 하므로 서버 배열이 계속 자란다. 이
+        문서에는 일정(events)도 함께 있고 Firestore 문서 한도는 1MiB라, 이력이
+        무한정 커지면 일정 저장까지 막힌다. 수신 측이 MEMO_HIST_TRIM_AT(600)
+        초과를 발견하면 cloudTrimMemoHist로 잘라낸 배열을 1회 기록한다(이때만
+        예외적으로 교체). 상한은 개수(500)와 글자수(300,000) 둘 다 본다.
+      · 본문(memo)은 합칠 수 없는 값이라 '마지막 저장 우선'이 그대로다. 다만
+        이력이 안 지워지므로 덮어써도 이력창에서 되찾을 수 있다.
+    ── C. 메모 자동 저장 + 화면 이탈 시 저장
+      · 증상: 메모는 '메모장을 나올 때' 단 한 번만 저장됐다. 폰에서 홈키를
+        누르거나 작업목록으로 빠져나가면 저장 기회가 아예 없었고, 안드로이드가
+        앱을 정리해버리면 쓰던 글이 통째로 사라졌다.
+      · 해결 (1) 타이핑 자동 저장 — 입력이 1.5초(MEMO_AUTOSAVE_MS) 멎으면
+        로컬(localStorage)에만 조용히 쓴다. 강제 종료(작업목록에서 밀어 없애기)는
+        신호 자체가 오지 않아 그 순간엔 아무것도 못 하므로, 미리 써두는 것만이
+        답이다. 서버로는 보내지 않는다(통신·비용 없음).
+        ※ 이력은 쌓지 않는다 — 타이핑을 멈출 때마다 이력이 생기면 한 번 쓰는
+          동안 수십 줄이 쌓여 이력창이 못 쓰게 된다. 이력은 종전대로 '나올 때'.
+        ※ 주기 실행이 아니다. 글자 입력이 있을 때만 타이머를 걸고, 그 안에 또
+          치면 다시 건다. 가만히 있으면 아무 일도 일어나지 않는다.
+      · 해결 (2) 화면 이탈 저장 — 홈키/작업목록/화면 꺼짐/탭 전환은
+        visibilitychange로, 웹의 탭 닫기·주소 이동은 pagehide로 신호가 온다.
+        이때는 평소 나올 때와 똑같이 본문+이력+클라우드까지 처리한다(변경이
+        있을 때만). 패널은 닫지 않아 돌아오면 쓰던 화면 그대로다.
+        저장 뒤 _memoOpenSnapshot을 현재값으로 옮겨, 돌아와 그대로 닫아도 같은
+        내용이 이력에 두 번 쌓이지 않게 한다.
+      · [안전장치] _bareCloseMemo에서 예약된 자동 저장 타이머를 취소한다. 닫은
+        뒤 뒤늦게 터지면, 그 사이 클라우드에서 받은 최신 본문을 화면에 남아
+        있던 옛 ta.value로 되돌려 버린다(패널이 닫혀 있을 땐 ta.value가 갱신되지
+        않기 때문). 이걸 막지 않으면 B에서 고친 유실이 다른 경로로 재발한다.
+      · 자동 저장은 memoText만 갱신하고 _memoOpenSnapshot은 건드리지 않는다.
+        스냅샷은 '이번에 열고 나서 고쳤는가'(이력 쌓기·편집 중 보호)의 기준이라
+        같이 옮기면 변경 판정이 무너진다.
+    ── D. "앱을 다시 깔면 메모만 사라진다"의 정체와 해결
+      · 증상: 폰을 재설치하고 로그인하면 일정은 전부 돌아오는데 메모와 이력만
+        비어 있었다. 몇 번을 다시 들어가도 계속 비었다. 같은 시점에 PC에서는
+        메모가 멀쩡히 보였다.
+      · 원인: 서버 문서에 memo/memoHist 필드가 '빈 값'이 아니라 아예 없었다.
+        cloudListenMemo는 이 경우 그냥 return 해버려(기존 일정만 있는 문서를
+        위한 방어), 기존 기기는 아무것도 받지 않고 자기 로컬 값을 그대로
+        들고 있었다 — 그래서 PC는 멀쩡해 보였고 "폰만 이상하다"로 보였다.
+        반면 새로 설치한 기기는 로컬도 비어 있어 받을 곳이 없고, openMemo의
+        cloudReadMemoOnce도 '필드 없음'을 빈 메모로 인정하므로 영영 빈 채로
+        굳었다. 같은 상태를 한쪽은 '무시', 다른 쪽은 '빈 값'으로 다르게
+        해석한 것이 두 기기가 달라 보인 이유다.
+      · 해결: 필드가 없을 때 window.onCloudMemoAbsent를 호출해, 로컬에 내용이
+        있으면 cloudSaveMemo로 한 번 올려 칸을 만든다. 서버가 비어 있을 때만
+        동작하므로 다른 기기 데이터를 덮을 수 없고, 로컬도 비어 있으면(진짜
+        신규 사용자) 아무 일도 하지 않는다. 세션당 1회만 시도하며, 로그아웃
+        시 플래그를 풀어 계정 전환 때 다시 시도한다.
+      · 참고: B의 changed 가드를 넣기 전에는 '열었다 닫기만 해도 push'가
+        우연히 이 칸을 메워주고 있었다. 가드로 그 경로가 막히면서 이 구멍이
+        드러났으므로, D는 B와 함께 가야 한다.
+
+    ── 공통
+      · localStorage 키(MEMO_KEY/MEMO_HIST_KEY/STORE)·Firestore 필드명·일정
+        (events) 로직은 무변경. 업데이트로 기존 데이터가 사라지지 않는다.
+      · ⚠️ 빌드 전 android/app/build.gradle 의 versionCode를 4로, versionName을
+        "1.0.1"로 올릴 것(versionCode 안 올리면 업로드 거부).
+
   [Rev630 변경점 — 시작일·종료일을 월~일 순서 커스텀 달력으로]
     · 증상: 일정 추가/수정의 시작일·종료일이 OS 기본 date 위젯이라, 탭하면
       뜨는 달력의 요일 순서가 일~토(OS 결정)로 고정돼 바꿀 수 없었다.
@@ -1438,7 +1502,7 @@
     signOut, onAuthStateChanged
   } from "https://www.gstatic.com/firebasejs/12.14.0/firebase-auth.js";
   import {
-    getFirestore, doc, getDoc, setDoc, onSnapshot
+    getFirestore, doc, getDoc, setDoc, onSnapshot, arrayUnion
   } from "https://www.gstatic.com/firebasejs/12.14.0/firebase-firestore.js";
 
   /* ---- 1) Firebase 초기화 (schedit 프로젝트) ---- */
@@ -1587,20 +1651,50 @@
                                     // (받기 전엔 빈 메모를 절대 올리지 않음 — 첫 로그인 덮어쓰기 방지)
 
   // 메모 본문/이력을 내 칸에 저장 (events는 손대지 않음 — merge)
-  window.cloudSaveMemo = async function(memo, memoHist, force) {
+  window.cloudSaveMemo = async function(memo, memoHist) {
     if (!currentUser) return;
     // [Rev610] 입구 잠그기: 클라우드를 아직 한 번도 못 받았으면 저장 보류.
     // "읽기 먼저, 쓰기 나중" — 새 기기 첫 로그인 때 빈 메모가 기존 데이터를 덮는 사고 차단.
-    // [Rev631] 단, force=true(사용자가 메모장을 직접 닫아 저장)면 가드를 건너뛴다.
-    //   자동 배경 push는 종전대로 가드 유지, 명시적 닫기 저장만 무조건 올린다
-    //   → "PC 로컬엔 남았는데 모바일엔 안 감"(로그인 직후 push 보류) 재발 방지.
-    if (!_cloudMemoLoaded && !force) return;
+    if (!_cloudMemoLoaded) return;
     try {
-      const payload = { memo, memoHist, memoAt: Date.now() };
+      // [Rev631] 이력(memoHist)은 '통째 교체'에서 'arrayUnion 추가'로 바꾼다.
+      //  ── 배경: 종전에는 내 기기가 가진 배열로 서버를 덮어썼다. 오프라인 동안
+      //     다른 기기가 쌓은 항목을 내 배열은 모르므로, 깨어나서 저장하는 순간
+      //     그 항목들이 통째로 사라졌다(이번 사고).
+      //  ── 해결: "이 항목들을 기존 배열에 추가해줘"라고 서버에 맡긴다. 합치는
+      //     일을 서버가 하므로 (1)저장 전에 읽을 필요가 없고 → 오프라인이어도
+      //     큐에 담겼다가 나중에 안전하게 반영되며, (2)두 기기가 동시에 올려도
+      //     서로를 지우지 않는다. 같은 항목({at,text} 완전 일치)은 서버가 중복
+      //     제거하므로 같은 걸 여러 번 올려도 늘어나지 않는다.
+      //  ── 본문(memo)은 합칠 수 없는 값이라 종전대로 덮어쓰기(마지막 저장 우선).
+      //  ※ setDoc+merge 유지: updateDoc과 달리 문서가 없어도 생성된다(신규 가입자).
+      const items = Array.isArray(memoHist)
+        ? memoHist.filter(h => h && typeof h.at === 'number' && typeof h.text === 'string')
+        : [];
+      const payload = { memo, memoAt: Date.now() };
+      if (items.length) payload.memoHist = arrayUnion(...items);
       _lastPushedMemoJson = JSON.stringify({ memo, memoHist });
       await setDoc(userDocRef(currentUser.uid), payload, { merge: true });
     } catch (e) {
       console.warn('cloudSaveMemo 실패:', e);
+    }
+  };
+
+  // [Rev631] 이력 정리(서버 용량 방어).
+  //  arrayUnion은 '추가'만 하므로 서버 배열이 계속 자란다. 이 문서에는 일정
+  //  (events)도 함께 들어 있고 Firestore 문서 한도는 1MiB라, 이력이 무한정
+  //  커지면 일정 저장까지 막힌다. 그래서 수신 측이 한도를 넘은 걸 발견하면
+  //  잘라낸 배열로 '한 번만' 통째 기록한다(이때만 예외적으로 교체).
+  //  넘칠 때만 드물게 실행되고, 잘라내는 기준이 정해져 있어(최신순) 여러 기기가
+  //  동시에 정리해도 같은 결과가 된다.
+  window.cloudTrimMemoHist = async function(trimmed) {
+    if (!currentUser) return;
+    if (!_cloudMemoLoaded) return;
+    if (!Array.isArray(trimmed)) return;
+    try {
+      await setDoc(userDocRef(currentUser.uid), { memoHist: trimmed }, { merge: true });
+    } catch (e) {
+      console.warn('cloudTrimMemoHist 실패:', e);
     }
   };
 
@@ -1645,8 +1739,19 @@
       if (typeof data.premium !== 'undefined' && typeof window.onCloudPremium === 'function') {
         window.onCloudPremium(data.premium === true);
       }
-      // 메모 필드가 아직 없는 사용자는 무시(기존 일정만 있는 문서 대비)
-      if (typeof data.memo === 'undefined' && typeof data.memoHist === 'undefined') return;
+      // 메모 필드가 아직 없는 사용자 — 수신할 내용은 없지만 그냥 끝내지 않는다.
+      // [Rev631] 서버에 메모 칸 자체가 없는 상태가 실제로 존재했고, 이것이
+      //   "앱을 다시 깔면 메모만 사라진다"의 정체였다. 일정은 칸이 있어 내려오고,
+      //   메모는 칸이 없어 받을 게 없는데, 기존 기기는 이 줄에서 그냥 돌아가
+      //   자기 로컬 값을 그대로 들고 있었다(그래서 PC는 멀쩡해 보였다). 반면
+      //   새로 설치한 기기는 로컬도 비어 있어 영영 빈 채로 굳었다.
+      //   → 본문에 '서버가 비었음'을 알려, 내 로컬에 내용이 있으면 한 번
+      //     올려서 칸을 만들게 한다(window.onCloudMemoAbsent). 서버에 아무것도
+      //     없을 때만 올리므로 남의 데이터를 덮을 여지가 없다.
+      if (typeof data.memo === 'undefined' && typeof data.memoHist === 'undefined') {
+        if (typeof window.onCloudMemoAbsent === 'function') window.onCloudMemoAbsent();
+        return;
+      }
       const memo = typeof data.memo === 'string' ? data.memo : '';
       const memoHist = Array.isArray(data.memoHist) ? data.memoHist : [];
       // 방금 내가 올린 것이 메아리쳐 온 경우 무시
@@ -1841,7 +1946,7 @@
 
 <!-- ===== 메모 수정 이력 (전체 큰 창) ===== -->
 <div id="memoHistory">
-  <div class="mh-head"><h2>메모 수정 이력 (최대 500개)</h2></div>
+  <div class="mh-head"><h2>메모 수정 이력</h2></div>
   <div class="mh-list" id="memoHistoryList"></div>
   <div class="mh-foot">
     <button type="button" class="btn primary" id="memoHistoryClose">닫기</button>
@@ -1912,7 +2017,7 @@
     <span style="font-weight:700;">📝 메모장</span>
     <span style="font-family:inherit; font-weight:600; color:var(--text); background:var(--surface); border:0.5px solid var(--line-strong); border-radius:8px; padding:5px 10px; letter-spacing:0.2px;">화면을 왼쪽으로 끌어서 열기</span>
   </div>
-  <div id="verLabel" style="text-align:right; font-size:11px; opacity:0.45; margin-top:10px;">v1.0.0</div>
+  <div id="verLabel" style="text-align:right; font-size:11px; opacity:0.45; margin-top:10px;">v1.0.1</div>
 </div>
 
 <!-- search result sheet -->
@@ -2419,13 +2524,42 @@ const MEMO_KEY = 'workcal.memo.v1';        // 현재 메모 본문
 const MEMO_HIST_KEY = 'workcal.memoHist.v1'; // 수정 이력 배열 [{at, text}]
 let memoText = '';
 let memoHistory = [];
-// [Rev631] _memoOpenSnapshot 제거 — 닫을 때 무조건 저장이라 변경 판정 기준이 필요 없다.
+let _memoOpenSnapshot = '';   // 메모장 열 때의 내용(닫을 때 변경 여부 비교용)
 
 function loadMemo() {
   try { memoText = localStorage.getItem(MEMO_KEY) || ''; } catch(e) { memoText = ''; }
   try { memoHistory = JSON.parse(localStorage.getItem(MEMO_HIST_KEY) || '[]'); }
   catch(e) { memoHistory = []; }
   if (!Array.isArray(memoHistory)) memoHistory = [];
+}
+
+/* [Rev631] 이력 합치기·상한 ------------------------------------------------
+   두 배열을 합쳐 최신순으로 정리한다. 같은 항목 판정은 {at,text} 완전 일치로,
+   서버(arrayUnion)의 중복 제거 기준과 똑같이 맞춘다. 이력을 지우는 기능이
+   없으므로 합쳐서 되살아나는 항목도 없다.
+   상한은 개수(MEMO_HIST_MAX)와 글자수(MEMO_HIST_MAX_CHARS) 둘 다 본다.
+   본문이 긴 사용자는 개수만으로는 문서 한도(1MiB)를 넘길 수 있기 때문. */
+const MEMO_HIST_MAX = 500;
+const MEMO_HIST_MAX_CHARS = 300000;   // 이력 전체 글자수 대략 상한(≈0.6MiB 여유)
+const MEMO_HIST_TRIM_AT = 600;        // 서버 배열이 이만큼 넘으면 정리 기록 1회
+
+function mergeMemoHist(a, b) {
+  const seen = new Set();
+  const out = [];
+  let chars = 0;
+  const all = (Array.isArray(a) ? a : []).concat(Array.isArray(b) ? b : []);
+  all.filter(h => h && typeof h.at === 'number' && typeof h.text === 'string')
+     .sort((x, y) => y.at - x.at)          // 최신순
+     .forEach(h => {
+       const key = h.at + '\u0000' + h.text;
+       if (seen.has(key)) return;
+       if (out.length >= MEMO_HIST_MAX) return;
+       if (chars + h.text.length > MEMO_HIST_MAX_CHARS && out.length) return;
+       seen.add(key);
+       chars += h.text.length;
+       out.push({ at: h.at, text: h.text });
+     });
+  return out;
 }
 function saveMemoBody() {
   try { localStorage.setItem(MEMO_KEY, memoText); } catch(e) {}
@@ -2439,6 +2573,64 @@ function saveMemoHistory() {
   if (window.cloudReady && typeof window.cloudSaveMemo === 'function') {
     window.cloudSaveMemo(memoText, memoHistory);
   }
+}
+
+/* [Rev631] 메모 자동 저장 + 화면 이탈 시 저장 --------------------------------
+   배경: 종전엔 메모가 '메모장을 나올 때' 단 한 번만 저장됐다. 폰에서 홈키를
+   누르거나 작업목록으로 빠져나가면 저장 기회가 없었고, 안드로이드가 앱을
+   정리해버리면 쓰던 글이 통째로 사라졌다.
+   두 갈래로 막는다.
+     (1) 타이핑 자동 저장 — 입력이 MEMO_AUTOSAVE_MS 동안 멎으면 '로컬에만'
+         조용히 쓴다. 강제 종료(작업목록에서 밀어 없애기 등)는 신호 자체가
+         오지 않아 그 순간엔 아무것도 못 하므로, 미리 써두는 것만이 답이다.
+         ※ 서버로는 보내지 않는다(통신·비용 없음). 이력도 쌓지 않는다 —
+           타이핑을 멈출 때마다 이력이 생기면 이력창이 못 쓰게 된다.
+     (2) 화면 이탈 저장 — 홈키/작업목록/화면 꺼짐/탭 전환은 visibilitychange로
+         신호가 온다. 이때는 평소 나갈 때와 똑같이 본문+이력+클라우드까지
+         처리한다. 패널은 닫지 않는다(돌아오면 쓰던 화면 그대로).
+   주의: 자동 저장은 memoText만 갱신하고 _memoOpenSnapshot은 건드리지 않는다.
+   스냅샷은 '이번에 열고 나서 고쳤는가'(이력 쌓기·편집 중 보호)의 기준이라,
+   같이 옮기면 변경 판정이 무너진다. */
+const MEMO_AUTOSAVE_MS = 1500;
+let _memoAutoTimer = null;
+
+function _memoAutosaveLocal() {
+  const ta = $('memoText');
+  if (!ta) return;
+  const now = ta.value;
+  if (now === memoText) return;     // 달라진 게 없으면 아무 일도 안 함
+  memoText = now;
+  try { localStorage.setItem(MEMO_KEY, memoText); } catch(e) {}
+}
+function scheduleMemoAutosave() {
+  if (_memoAutoTimer) clearTimeout(_memoAutoTimer);
+  _memoAutoTimer = setTimeout(() => {
+    _memoAutoTimer = null;
+    _memoAutosaveLocal();
+  }, MEMO_AUTOSAVE_MS);
+}
+// 홈키·작업목록·화면 꺼짐 등으로 화면에서 물러날 때: 나갈 때와 동일하게 저장.
+// 패널이 열려 있지 않으면 할 일이 없다.
+function flushMemoOnLeave() {
+  if (_memoAutoTimer) { clearTimeout(_memoAutoTimer); _memoAutoTimer = null; }
+  const panel = $('memoPanel');
+  if (!panel || !panel.classList.contains('open')) return;
+  const ta = $('memoText');
+  if (!ta) return;
+  const now = ta.value;
+  const changed = (now !== _memoOpenSnapshot);
+  memoText = now;
+  try { localStorage.setItem(MEMO_KEY, memoText); } catch(e) {}
+  if (!changed) return;             // 안 고쳤으면 이력·클라우드 모두 건너뜀
+  memoHistory.unshift({ at: Date.now(), text: now });
+  if (memoHistory.length > MEMO_HIST_MAX) memoHistory.length = MEMO_HIST_MAX;
+  try { localStorage.setItem(MEMO_HIST_KEY, JSON.stringify(memoHistory)); } catch(e) {}
+  if (window.cloudReady && typeof window.cloudSaveMemo === 'function') {
+    window.cloudSaveMemo(memoText, memoHistory);
+  }
+  // 저장했으니 기준을 현재값으로 옮긴다. 돌아와서 그대로 닫아도 같은 내용이
+  // 이력에 두 번 쌓이지 않는다.
+  _memoOpenSnapshot = now;
 }
 // 'YYYY.MM.DD HH:MM' 표시
 function fmtWhen(ts) {
@@ -2462,8 +2654,9 @@ async function openMemo() {
     } catch (e) { /* 무시: 기존 memoText 유지 */ }
   }
 
-  // [Rev631] 화면은 항상 memoText를 뿌린다. (스냅샷 변경판정 제거 — 닫을 때 무조건 저장)
+  // 단일 루트: 화면은 항상 memoText를 뿌리고, 스냅샷도 그 값으로 잡는다.
   ta.value = memoText;
+  _memoOpenSnapshot = memoText;   // 닫을 때 변경판정 기준(채운 값 기준이어야 안전)
 
   // 상단 가운데 오늘 날짜·요일
   const wd = ['일','월','화','수','목','금','토'];
@@ -2478,22 +2671,29 @@ async function openMemo() {
 // [Rev617] 순수 닫기(엔진 전용): 메모 본문/이력 저장 + 화면 닫기.
 // 스택/history는 엔진이 관리하므로 여기서 history.back을 부르지 않는다.
 function _bareCloseMemo() {
+  // [Rev631] 예약된 자동 저장이 남아 있으면 취소한다. 닫은 뒤 뒤늦게 터지면
+  //   그 사이 클라우드에서 받은 최신 본문을 화면에 남아 있던 옛 ta.value로
+  //   되돌려 버린다(패널이 닫혀 있을 땐 ta.value가 갱신되지 않기 때문).
+  if (_memoAutoTimer) { clearTimeout(_memoAutoTimer); _memoAutoTimer = null; }
   const ta = $('memoText');
   const now = ta.value;
-  // [Rev631] 무조건 저장 정책: 변경 여부를 판단하지 않는다.
-  //  · 메모장에 들어왔다 나가면 내용이 같든 다르든 무조건 본문 저장 + 이력 1개 적립.
-  //  · 스냅샷(_memoOpenSnapshot) 기반 변경 판정(changed/isDirty)은 전부 제거.
-  //  · 이력은 최신순 unshift, 최대 500개 상한만 유지(판단 아님, 단순 상한).
-  //  · 클라우드 저장은 force=true 로 입구 가드(_cloudMemoLoaded)를 건너뛴다.
-  //    (사용자가 직접 닫은 명시적 저장이므로 로그인 직후에도 반드시 올린다.)
+  const changed = (now !== _memoOpenSnapshot);
   memoText = now;
-  memoHistory.unshift({ at: Date.now(), text: now });
-  if (memoHistory.length > 500) memoHistory.length = 500;
-  try { localStorage.setItem(MEMO_KEY, memoText); } catch(e) {}
-  try { localStorage.setItem(MEMO_HIST_KEY, JSON.stringify(memoHistory)); } catch(e) {}
-  if (window.cloudReady && typeof window.cloudSaveMemo === 'function') {
-    window.cloudSaveMemo(memoText, memoHistory, true);   // force: 가드 무시하고 무조건 push
+  if (changed) {
+    memoHistory.unshift({ at: Date.now(), text: now });
+    if (memoHistory.length > MEMO_HIST_MAX) memoHistory.length = MEMO_HIST_MAX;
   }
+  try { localStorage.setItem(MEMO_KEY, memoText); } catch(e) {}
+  if (changed) { try { localStorage.setItem(MEMO_HIST_KEY, JSON.stringify(memoHistory)); } catch(e) {} }
+  // [Rev631] 변경이 없으면 클라우드에 쓰지 않는다.
+  //   종전엔 changed와 무관하게 push해서, 옛 내용을 들고 있던 기기가 메모장을
+  //   열었다 닫기만 해도 본문(memo)이 그 옛값으로 덮였다. 읽기만 한 기기는
+  //   쓰지 않는 게 맞다. 이력은 arrayUnion이라 안전하지만 본문은 덮어쓰기이므로
+  //   이 가드가 필요하다.
+  if (changed && window.cloudReady && typeof window.cloudSaveMemo === 'function') {
+    window.cloudSaveMemo(memoText, memoHistory);
+  }
+  _memoOpenSnapshot = now;
   $('memoPanel').classList.remove('open');
   ta.blur();
   if (!document.querySelector('.sheet.open, .picker.open, #memoHistory.open')) unlockBack();
@@ -2780,8 +2980,18 @@ function render() {
     row.appendChild(dlabel);
 
     const di = iso(d);
-    const dayEvents = events.filter(e => e.start === di && e.end === di
-      && isVisibleType(e));
+    // [Rev631] 코너(직전달 토/일)에도 그날 '걸치는' 기간 일정을 표시한다.
+    //   종전엔 e.start===di && e.end===di 라 단일일 일정만 잡혀, 주말에 걸친
+    //   기간 일정이 코너에서만 보이지 않았다(본문 주말칸은 Rev628에서 처리됨).
+    //   본문 주말칸과 같은 규칙 적용 — '업무'는 단일·기간 구분 없이 제외한다.
+    //   (코너를 탭하면 열리는 openDay도 주말에서 업무를 거르므로, 제외하지
+    //    않으면 제목은 보이는데 탭하면 비어 있는 어긋남이 생긴다.)
+    const dayEvents = events.filter(e => {
+      if (!(e.start <= di && e.end >= di)) return false;
+      if (!isVisibleType(e)) return false;
+      if (!e.type || e.type === 'work') return false;
+      return true;
+    });
 
     if (cornerHol) {
       // 공휴일이면 공휴일 이름을 우선 표시 (예: 추석연휴)
@@ -3955,6 +4165,16 @@ if ($('restoreBtn')) $('restoreBtn').onclick = restoreSubscription;
 $('memoBack').onclick = closeMemo;
 $('memoHistoryBtn').onclick = openMemoHistory;
 $('memoHistoryClose').onclick = closeMemoHistory;
+
+// [Rev631] 메모 자동 저장 배선.
+//  · input — 타이핑이 멎으면 로컬에만 저장(서버 안 감, 이력 안 쌓음).
+//  · visibilitychange — 홈키/작업목록/화면 꺼짐/탭 전환. 나갈 때와 동일 저장.
+//  · pagehide — 웹에서 탭을 닫거나 다른 주소로 이동할 때.
+$('memoText').addEventListener('input', scheduleMemoAutosave);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) flushMemoOnLeave();
+});
+window.addEventListener('pagehide', flushMemoOnLeave);
 // 메모장에서 오른쪽으로 드래그하면 달력으로 닫기 + 상단바 탭하면 키보드 내림
 (function(){
   const panel = $('memoPanel');
@@ -4030,24 +4250,69 @@ window.onCloudMemoData = function(memo, memoHist) {
   const panelOpen = panel && panel.classList.contains('open');
   const ta = $('memoText');
 
-  // [Rev631] 스냅샷/isDirty 제거에 맞춰 단순화.
-  //  · 메모장이 열려 있으면(panelOpen) 본문·화면을 절대 건드리지 않는다.
-  //    (사용자가 보거나 쓰는 중일 수 있고, 닫을 때 무조건 저장이 최종값을 확정하므로
-  //     실시간 수신으로 화면을 바꿔 혼란을 주지 않는다 — 마지막에 닫은 쪽이 최신.)
-  //  · 메모장이 닫혀 있을 때만 서버 최신을 로컬/변수에 반영한다.
-  //  · 히스토리는 항상 반영(아래) — 다른 기기에서 쌓인 이력이 사라지지 않게.
-  if (!panelOpen) {
+  // [Rev611] 본문 갱신 조건을 "메모장 열림(panelOpen)"에서
+  //          "지금 실제로 편집 중인가"로 정교화한다.
+  //  ── 배경: Rev610까지는 메모장이 떠 있기만 하면(panelOpen) 본문 갱신을
+  //     통째로 막았다. 그 결과 "메모장을 열어 가만히 보고만 있는데" 다른 기기에서
+  //     바뀐 내용이 화면에 안 들어오고, 그 상태로 메모장을 닫으면 옛 화면값이
+  //     클라우드 최신을 덮어쓰는 사고가 났다(이번에 PC에서 겪은 문제).
+  //  ── 해결: 일정(events)이 편집 폼과 분리돼 있어 뒤에서 자연 갱신되는 것처럼,
+  //     메모도 "진짜 편집 중일 때"만 본문을 보호하고, 그 외에는 갱신되게 한다.
+  //     편집 중 판정은 두 신호를 OR로 본다.
+  //       (1) isEditing — textarea에 포커스가 있음(키보드 띄우고 타이핑 중)
+  //       (2) isDirty   — 열었을 때(_memoOpenSnapshot)와 화면 내용이 달라짐
+  //                       (= 저장 안 한 내 수정이 있음. 포커스가 잠깐 빠져도 보호)
+  //     → 둘 다 아니면(닫혀 있거나, 열려도 구경만 하는 중) 서버 최신으로 갱신.
+  //     → 하나라도 참이면 본문은 안 덮고(내 글자/수정 보호), 히스토리만 받는다.
+  //     ※ 본문은 못 합치므로 충돌 시 "마지막에 저장한 쪽이 최신"은 그대로다.
+  const isEditing = panelOpen && ta && (document.activeElement === ta);
+  const isDirty   = panelOpen && ta && (ta.value !== _memoOpenSnapshot);
+  const editing   = isEditing || isDirty;
+
+  // 본문: 편집 중이 아닐 때만 갱신 (닫혀 있을 때 + 열고 구경만 할 때 포함)
+  if (!editing) {
     memoText = (typeof memo === 'string') ? memo : '';
     try { localStorage.setItem(MEMO_KEY, memoText); } catch(e) {}
+    // 메모장이 열린 채(구경 중) 갱신된 경우 화면 textarea와 기준 스냅샷도 함께 갱신.
+    // 기준값까지 새로 잡아둬야, 이후 닫을 때 "안 고쳤는데 옛값으로 덮어쓰는" 일이 없다.
+    if (panelOpen && ta) {
+      ta.value = memoText;
+      _memoOpenSnapshot = memoText;
+    }
   }
 
   // 히스토리: 항상 갱신 (열려 있어도) — 다른 기기에서 쌓인 버전이 사라지지 않게.
+  // [Rev631] '교체'에서 '합치기'로. 서버가 arrayUnion으로 지켜주는 것과 별개로,
+  //   받는 쪽도 합쳐야 안전하다. 옛 버전이 깔린 기기가 아직 통째 교체를 하거나,
+  //   정리(trim) 직후 도착한 스냅샷이 내 로컬 항목보다 적을 수 있기 때문.
+  //   한쪽이라도 기억하고 있으면 잃지 않는 구조가 된다.
   if (Array.isArray(memoHist)) {
-    memoHistory = memoHist;
+    memoHistory = mergeMemoHist(memoHist, memoHistory);
     try { localStorage.setItem(MEMO_HIST_KEY, JSON.stringify(memoHistory)); } catch(e) {}
+    // 서버 배열이 상한을 크게 넘었으면 잘라낸 결과를 1회 기록(용량 방어)
+    if (memoHist.length > MEMO_HIST_TRIM_AT
+        && typeof window.cloudTrimMemoHist === 'function') {
+      window.cloudTrimMemoHist(memoHistory);
+    }
     // 이력창이 열려 있으면 목록 다시 그림
     if ($('memoHistory') && $('memoHistory').classList.contains('open')) openMemoHistory();
   }
+};
+
+// [Rev631] 서버에 메모 칸이 아예 없을 때: 내 로컬 내용을 한 번 올려 칸을 만든다.
+//   "앱을 다시 깔면 메모만 사라진다"의 해결. 올릴 게 없으면(로컬도 비었으면)
+//   아무 일도 하지 않는다 — 진짜 신규 사용자에게 빈 값을 쓰지 않기 위함.
+//   서버가 비어 있을 때만 동작하므로 다른 기기 데이터를 덮을 수 없다.
+//   한 세션에 한 번만 시도한다(올린 직후 메아리로 다시 불릴 여지 차단).
+let _memoSeedTried = false;
+window.onCloudMemoAbsent = function() {
+  if (_memoSeedTried) return;
+  _memoSeedTried = true;
+  const hasBody = (typeof memoText === 'string' && memoText !== '');
+  const hasHist = (Array.isArray(memoHistory) && memoHistory.length > 0);
+  if (!hasBody && !hasHist) return;           // 올릴 게 없으면 그냥 둔다
+  if (!window.cloudReady || typeof window.cloudSaveMemo !== 'function') return;
+  window.cloudSaveMemo(memoText, memoHistory);
 };
 
 // Firebase 모듈이 준비된 뒤 콜백 실행 (이미 준비됐으면 즉시)
@@ -4102,6 +4367,7 @@ window.onAuthChange = async function(user) {
   } else {
     // 로그아웃 상태
     _cloudStarted = false;
+    _memoSeedTried = false;   // [Rev631] 계정 전환 시 메모 칸 만들기 재시도 허용
     if (typeof window.cloudStop === 'function') window.cloudStop();
     if ($('accountEmail')) $('accountEmail').textContent = '—';
     showAuthGate();
